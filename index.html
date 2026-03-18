@@ -1,0 +1,774 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CineTrack — Movie Search & Watchlist</title>
+    <meta name="description" content="Search millions of movies powered by TMDB, save your watchlist and filter by rating, year, or title." />
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet" />
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+      *{box-sizing:border-box;}
+      :root{color-scheme:dark;}
+      body{background:#111;font-family:'Inter',sans-serif;margin:0;}
+      ::-webkit-scrollbar{width:5px;}
+      ::-webkit-scrollbar-track{background:#111;}
+      ::-webkit-scrollbar-thumb{background:#333;border-radius:3px;}
+      @keyframes fadeUp{from{opacity:0;transform:translateY(18px);}to{opacity:1;transform:translateY(0);}}
+      @keyframes heartPop{0%{transform:scale(1);}40%{transform:scale(1.5);}70%{transform:scale(0.88);}100%{transform:scale(1);}}
+      @keyframes shimmer{0%{background-position:-500px 0;}100%{background-position:500px 0;}}
+      .shimmer{background:linear-gradient(90deg,#1a1a1a 25%,#252525 50%,#1a1a1a 75%);background-size:500px 100%;animation:shimmer 1.4s infinite;}
+      .card-in{animation:fadeUp .38s ease forwards;}
+      .heart-pop{animation:heartPop .32s ease;}
+      .line-clamp-2{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;}
+      select option{background:#1e1e1e;color:#fff;}
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="text/babel">
+      const { useState, useEffect, useCallback, useRef, useMemo } = React;
+
+      /* ── Constants ─────────────────────────────────────────── */
+      const BEARER = "eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiIzZGZlYzkwNDQ5ODQ0NjQwZGJlNWZmZWM2ZDJkNmJjZiIsIm5iZiI6MTc3MzgzMjE0MS42ODQsInN1YiI6IjY5YmE4N2NkMjlkMjMzNTY3NDY3NTBhNyIsInNjb3BlcyI6WyJhcGlfcmVhZCJdLCJ2ZXJzaW9uIjoxfQ.EBTv9YxkhmVaiuftPYDq9lxsRinMKFoJQqhJWc_trZo";
+      const BASE = "https://api.themoviedb.org/3";
+      const hdrs = { Authorization:`Bearer ${BEARER}`, "Content-Type":"application/json" };
+
+      // TMDB genre id → name map (top genres)
+      const GENRE_MAP = {
+        28:"Action",12:"Adventure",16:"Animation",35:"Comedy",80:"Crime",
+        99:"Documentary",18:"Drama",10751:"Family",14:"Fantasy",27:"Horror",
+        9648:"Mystery",10749:"Romance",878:"Sci-Fi",53:"Thriller",37:"Western",
+      };
+
+      // Genre filter chips (id=0 means "All")
+      const GENRE_CHIPS = [
+        {id:0,   label:"All"},
+        {id:28,  label:"Action"},
+        {id:35,  label:"Comedy"},
+        {id:18,  label:"Drama"},
+        {id:27,  label:"Horror"},
+        {id:878, label:"Sci-Fi"},
+        {id:16,  label:"Animation"},
+        {id:10749,label:"Romance"},
+        {id:53,  label:"Thriller"},
+      ];
+
+      async function tmdb(path, params={}) {
+        const url = new URL(BASE + path);
+        Object.entries(params).forEach(([k,v]) => url.searchParams.set(k,v));
+        const res = await fetch(url, {headers:hdrs});
+        if (!res.ok) throw new Error(`TMDB ${res.status}`);
+        return res.json();
+      }
+
+      /* ── Custom hooks ──────────────────────────────────────── */
+      function useDebounce(val, ms) {
+        const [d, setD] = useState(val);
+        useEffect(() => { const t=setTimeout(()=>setD(val),ms); return ()=>clearTimeout(t); },[val,ms]);
+        return d;
+      }
+
+      function useLocalStorage(key, init) {
+        const [val, setVal] = useState(() => {
+          try { const s=localStorage.getItem(key); return s?JSON.parse(s):init; } catch { return init; }
+        });
+        const set = useCallback(v => {
+          setVal(prev => {
+            const next = typeof v==="function"?v(prev):v;
+            localStorage.setItem(key, JSON.stringify(next));
+            return next;
+          });
+        },[key]);
+        return [val, set];
+      }
+
+      /* ── SkeletonCard ──────────────────────────────────────── */
+      function SkeletonCard() {
+        return (
+          <div className="rounded-2xl overflow-hidden" style={{background:'#181818'}}>
+            <div className="shimmer" style={{height:272}}/>
+            <div className="p-3 space-y-2">
+              <div className="shimmer rounded h-4 w-4/5"/>
+              <div className="shimmer rounded h-3 w-2/5"/>
+            </div>
+          </div>
+        );
+      }
+
+      /* ── RatingBadge ───────────────────────────────────────── */
+      /* Color tiers: ≥7 gold, 5–7 orange, <5 muted-red, 0 grey */
+      function ratingColor(r) {
+        if (!r || r === 0) return {bg:"rgba(80,80,80,0.85)", text:"#aaa"};
+        if (r >= 7)        return {bg:"rgba(202,138,4,0.88)",  text:"#FFF"};
+        if (r >= 5)        return {bg:"rgba(194,65,12,0.82)",  text:"#FED7AA"};
+        return               {bg:"rgba(153,27,27,0.82)",        text:"#FCA5A5"};
+      }
+
+      function RatingBadge({rating}) {
+        const {bg, text} = ratingColor(rating);
+        return (
+          <div className="absolute bottom-2 left-2 flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-bold"
+            style={{background:bg, color:text, backdropFilter:"blur(4px)"}}>
+            <svg width="10" height="10" viewBox="0 0 20 20" fill="currentColor">
+              <path d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/>
+            </svg>
+            {rating ? rating.toFixed(1) : "N/A"}
+          </div>
+        );
+      }
+
+      /* ── NoPosterPlaceholder ───────────────────────────────── */
+      function NoPosterPlaceholder() {
+        return (
+          <div className="w-full h-full flex flex-col items-center justify-center gap-2"
+            style={{background:"#1a1a1a"}}>
+            <svg className="w-10 h-10" viewBox="0 0 24 24" fill="none" stroke="#3f3f46" strokeWidth="1.5">
+              <rect x="3" y="3" width="18" height="18" rx="2" ry="2"/>
+              <circle cx="8.5" cy="8.5" r="1.5"/>
+              <polyline points="21 15 16 10 5 21"/>
+              <line x1="2" y1="2" x2="22" y2="22" stroke="#52525b"/>
+            </svg>
+            <span className="text-xs text-zinc-600 font-medium">No Poster</span>
+          </div>
+        );
+      }
+
+      /* ── HeartBtn ──────────────────────────────────────────── */
+      function HeartBtn({id, inWatchlist, onClick, popped}) {
+        return (
+          <button
+            id={id}
+            onClick={onClick}
+            className={`absolute top-2 right-2 z-10 p-1.5 rounded-full transition-all ${popped?"heart-pop":""}`}
+            style={{
+              background: inWatchlist ? "rgba(239,68,68,0.25)" : "rgba(0,0,0,0.55)",
+              backdropFilter:"blur(6px)",
+              border: inWatchlist ? "1px solid rgba(239,68,68,0.4)" : "1px solid rgba(255,255,255,0.08)",
+            }}
+            title={inWatchlist?"Remove from watchlist":"Add to watchlist"}
+          >
+            {inWatchlist ? (
+              /* Filled heart — clearly saved */
+              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="#EF4444">
+                <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
+              </svg>
+            ) : (
+              /* Outline heart — not saved */
+              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.7)" strokeWidth="2">
+                <path d="M20.84 4.61a5.5 5.5 0 00-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 00-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 000-7.78z" strokeLinecap="round" strokeLinejoin="round"/>
+              </svg>
+            )}
+          </button>
+        );
+      }
+
+      /* ── MovieCard ─────────────────────────────────────────── */
+      function MovieCard({movie, imageBase, inWatchlist, onToggle, onSelect, index}) {
+        const [popped, setPopped] = useState(false);
+        const [hovered, setHovered] = useState(false);
+        const hasPoster = !!movie.poster_path;
+        const posterUrl = hasPoster ? `${imageBase}w342${movie.poster_path}` : null;
+        const year = movie.release_date ? movie.release_date.slice(0,4) : "—";
+
+        // First genre from genre_ids
+        const genreLabel = movie.genre_ids && movie.genre_ids.length > 0
+          ? (GENRE_MAP[movie.genre_ids[0]] || null)
+          : null;
+
+        const toggleHandler = e => {
+          e.stopPropagation();
+          setPopped(true);
+          onToggle(movie);
+          setTimeout(()=>setPopped(false), 380);
+        };
+
+        return (
+          <div
+            id={`card-${movie.id}`}
+            onClick={()=>onSelect(movie)}
+            className="card-in relative rounded-2xl overflow-hidden cursor-pointer"
+            style={{
+              background:"#181818",
+              opacity:0,
+              animationDelay:`${Math.min(index*50,380)}ms`,
+              animationFillMode:"forwards",
+              transition:"transform .22s ease, box-shadow .22s ease",
+              transform: hovered ? "scale(1.045)" : "scale(1)",
+              boxShadow: hovered ? "0 10px 40px rgba(0,0,0,0.75)" : "none",
+            }}
+            onMouseEnter={()=>setHovered(true)}
+            onMouseLeave={()=>setHovered(false)}
+          >
+            {/* Poster / placeholder */}
+            <div className="relative" style={{height:272}}>
+              {hasPoster ? (
+                <img src={posterUrl} alt={movie.title} className="w-full h-full object-cover"
+                  onError={e=>{e.target.style.display="none"; e.target.nextSibling.style.display="flex";}}
+                />
+              ) : null}
+              {/* Fallback shown when no poster or img error */}
+              <div style={{display: hasPoster ? "none" : "flex", height:"100%"}}>
+                <NoPosterPlaceholder/>
+              </div>
+
+              {/* Hover overlay with play cue */}
+              <div className="absolute inset-0 flex items-center justify-center transition-all"
+                style={{
+                  background: hovered ? "rgba(0,0,0,0.45)" : "rgba(0,0,0,0)",
+                  opacity: hovered ? 1 : 0,
+                  transition:"opacity .2s ease",
+                }}>
+                <div className="w-11 h-11 rounded-full flex items-center justify-center"
+                  style={{background:"rgba(255,255,255,0.15)", backdropFilter:"blur(4px)"}}>
+                  <svg className="w-5 h-5 text-white" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M8 5v14l11-7z"/>
+                  </svg>
+                </div>
+              </div>
+
+              {/* Bottom gradient */}
+              <div className="absolute inset-x-0 bottom-0" style={{
+                height:"60%",
+                background:"linear-gradient(to top, rgba(24,24,24,0.95) 0%, transparent 100%)",
+              }}/>
+
+              {/* Heart */}
+              <HeartBtn
+                id={`watchlist-btn-${movie.id}`}
+                inWatchlist={inWatchlist}
+                onClick={toggleHandler}
+                popped={popped}
+              />
+
+              {/* Rating badge — overlay only, no duplicate below */}
+              <RatingBadge rating={movie.vote_average}/>
+            </div>
+
+            {/* Card text — clean hierarchy */}
+            <div className="px-3 pt-2.5 pb-3">
+              <p className="font-semibold text-sm leading-snug text-white line-clamp-2 mb-1">
+                {movie.title}
+              </p>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="text-xs text-zinc-500">{year}</span>
+                {genreLabel && (
+                  <>
+                    <span className="text-zinc-700 text-xs">·</span>
+                    <span className="text-xs px-1.5 py-0.5 rounded-md font-medium"
+                      style={{background:"rgba(255,255,255,0.07)", color:"#a1a1aa"}}>
+                      {genreLabel}
+                    </span>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      /* ── StarRating (for modal only) ───────────────────────── */
+      function StarRating({rating}) {
+        const score = ((rating||0)/10)*5;
+        return (
+          <div className="flex items-center gap-0.5" title={`${rating?.toFixed(1)} / 10`}>
+            {[1,2,3,4,5].map(i => {
+              const f=score>=i; const h=!f&&score>=i-0.5;
+              const fill=f?"#FACC15":h?"url(#h"+i+")":"#3f3f46";
+              return (
+                <svg key={i} width="13" height="13" viewBox="0 0 20 20">
+                  <defs><linearGradient id={"h"+i}><stop offset="50%" stopColor="#FACC15"/><stop offset="50%" stopColor="#3f3f46"/></linearGradient></defs>
+                  <path fill={fill} d="M9.049 2.927c.3-.921 1.603-.921 1.902 0l1.07 3.292a1 1 0 00.95.69h3.462c.969 0 1.371 1.24.588 1.81l-2.8 2.034a1 1 0 00-.364 1.118l1.07 3.292c.3.921-.755 1.688-1.54 1.118l-2.8-2.034a1 1 0 00-1.175 0l-2.8 2.034c-.784.57-1.838-.197-1.539-1.118l1.07-3.292a1 1 0 00-.364-1.118L2.98 8.72c-.783-.57-.38-1.81.588-1.81h3.461a1 1 0 00.951-.69l1.07-3.292z"/>
+                </svg>
+              );
+            })}
+            <span className="ml-1 text-xs text-zinc-400">{rating?rating.toFixed(1):"N/A"}/10</span>
+          </div>
+        );
+      }
+
+      /* ── MovieModal ────────────────────────────────────────── */
+      function MovieModal({movie, imageBase, inWatchlist, onToggle, onClose}) {
+        const [details, setDetails] = useState(null);
+        const [loading, setLoading] = useState(true);
+
+        useEffect(() => {
+          setLoading(true);
+          tmdb(`/movie/${movie.id}`)
+            .then(setDetails).catch(()=>setDetails(movie)).finally(()=>setLoading(false));
+        },[movie.id]);
+
+        useEffect(() => {
+          const h=e=>{if(e.key==="Escape")onClose();};
+          window.addEventListener("keydown",h);
+          return ()=>window.removeEventListener("keydown",h);
+        },[onClose]);
+
+        const d=details||movie;
+        const posterUrl=d.poster_path?`${imageBase}w500${d.poster_path}`:null;
+        const backdropUrl=d.backdrop_path?`${imageBase}w1280${d.backdrop_path}`:null;
+        const year=d.release_date?d.release_date.slice(0,4):"N/A";
+        const genres=d.genres?d.genres.map(g=>g.name):[];
+        const runtime=d.runtime;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{background:"rgba(0,0,0,0.9)", backdropFilter:"blur(10px)"}}
+            onClick={e=>{if(e.target===e.currentTarget)onClose();}}>
+            <div className="card-in relative w-full max-w-3xl rounded-2xl overflow-hidden"
+              style={{background:"#1c1c1c", maxHeight:"90vh", opacity:0, animationDelay:"0ms", animationFillMode:"forwards"}}>
+
+              {/* Backdrop tint */}
+              {backdropUrl && (
+                <div className="absolute inset-0 z-0 opacity-10"
+                  style={{backgroundImage:`url(${backdropUrl})`,backgroundSize:"cover",backgroundPosition:"center top"}}/>
+              )}
+
+              {/* Close */}
+              <button id="modal-close-btn" onClick={onClose}
+                className="absolute top-3 right-3 z-20 p-1.5 rounded-full transition-colors"
+                style={{background:"rgba(255,255,255,0.09)"}}>
+                <svg className="w-4 h-4 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                  <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+
+              <div className="relative z-10 flex flex-col sm:flex-row overflow-y-auto" style={{maxHeight:"90vh"}}>
+                {/* Poster */}
+                <div className="flex-shrink-0 sm:w-48" style={{minHeight:190}}>
+                  {posterUrl
+                    ? <img src={posterUrl} alt={d.title} className="w-full h-full object-cover" style={{minHeight:190}}/>
+                    : <div style={{height:280}}><NoPosterPlaceholder/></div>
+                  }
+                </div>
+
+                <div className="p-6 flex flex-col gap-4 flex-1">
+                  {loading ? (
+                    <div className="space-y-3 pt-1">
+                      {[3/4,1/3,1,1,2/3].map((w,i)=>(
+                        <div key={i} className="shimmer rounded" style={{height:i===0?26:14, width:`${w*100}%`}}/>
+                      ))}
+                    </div>
+                  ) : (
+                    <>
+                      <div>
+                        <h2 className="text-xl font-bold text-white leading-tight">{d.title}</h2>
+                        <p className="text-zinc-500 text-sm mt-0.5">
+                          {year}{runtime?` · ${Math.floor(runtime/60)}h ${runtime%60}m`:""}
+                        </p>
+                      </div>
+                      <StarRating rating={d.vote_average}/>
+                      {genres.length>0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {genres.map(g=>(
+                            <span key={g} className="px-2.5 py-0.5 rounded-full text-xs font-medium text-zinc-300"
+                              style={{background:"rgba(255,255,255,0.08)"}}>
+                              {g}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <p className="text-zinc-400 text-sm leading-relaxed">{d.overview||"No overview available."}</p>
+                      <button
+                        id={`modal-watchlist-btn-${movie.id}`}
+                        onClick={()=>onToggle(d)}
+                        className="mt-auto flex items-center gap-2 px-4 py-2.5 rounded-xl font-semibold text-sm text-white transition-opacity"
+                        style={{background:inWatchlist?"#DC2626":"rgba(255,255,255,0.1)"}}
+                        onMouseEnter={e=>e.currentTarget.style.opacity="0.85"}
+                        onMouseLeave={e=>e.currentTarget.style.opacity="1"}
+                      >
+                        {inWatchlist ? (
+                          <><svg className="w-4 h-4" fill="currentColor" viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>Remove from Watchlist</>
+                        ) : (
+                          <><svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 00-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 00-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 000-7.78z" strokeLinecap="round" strokeLinejoin="round"/></svg>Add to Watchlist</>
+                        )}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      /* ── SearchControls (Genre chips + Sort dropdown) ──────── */
+      function SearchControls({genreFilter, setGenreFilter, sortBy, setSortBy}) {
+        return (
+          <div className="flex flex-wrap items-center gap-3 mb-5">
+            {/* Genre chips */}
+            <div className="flex flex-wrap gap-1.5">
+              {GENRE_CHIPS.map(g => (
+                <button
+                  key={g.id}
+                  id={`genre-chip-${g.id}`}
+                  onClick={()=>setGenreFilter(g.id)}
+                  className="px-3 py-1 rounded-full text-xs font-semibold transition-all"
+                  style={{
+                    background: genreFilter===g.id ? "#E50914" : "rgba(255,255,255,0.07)",
+                    color: genreFilter===g.id ? "#fff" : "#71717a",
+                    border: genreFilter===g.id ? "1px solid #E50914" : "1px solid rgba(255,255,255,0.08)",
+                  }}
+                >
+                  {g.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Spacer */}
+            <div className="flex-1"/>
+
+            {/* Sort dropdown */}
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-zinc-500 font-medium">Sort</label>
+              <select
+                id="sort-select"
+                value={sortBy}
+                onChange={e=>setSortBy(e.target.value)}
+                className="text-xs font-medium rounded-lg px-2.5 py-1.5 outline-none"
+                style={{
+                  background:"rgba(255,255,255,0.07)", color:"#d4d4d8",
+                  border:"1px solid rgba(255,255,255,0.1)", cursor:"pointer",
+                }}
+              >
+                <option value="relevance">Relevance</option>
+                <option value="rating">Rating ↓</option>
+                <option value="popularity">Popularity ↓</option>
+                <option value="year">Release Year ↓</option>
+              </select>
+            </div>
+          </div>
+        );
+      }
+
+      /* ── WatchlistFilters ──────────────────────────────────── */
+      function WatchlistFilters({sort, onChange}) {
+        const opts=[
+          {value:"rating",label:"Rating ↓"},
+          {value:"year",  label:"Year ↓"},
+          {value:"title", label:"Title A→Z"},
+        ];
+        return (
+          <div className="flex flex-wrap gap-2 mb-5">
+            {opts.map(o=>(
+              <button key={o.value} id={`filter-${o.value}`} onClick={()=>onChange(o.value)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold transition-all"
+                style={{
+                  background:sort===o.value?"#E50914":"rgba(255,255,255,0.06)",
+                  color:sort===o.value?"#fff":"#71717a",
+                  border:sort===o.value?"1px solid #E50914":"1px solid rgba(255,255,255,0.08)",
+                }}>
+                {o.label}
+              </button>
+            ))}
+          </div>
+        );
+      }
+
+      /* ── Pagination ────────────────────────────────────────── */
+      function Pagination({page, totalPages, onPrev, onNext}) {
+        if(totalPages<=1) return null;
+        const max=Math.min(totalPages,500);
+        return (
+          <div className="flex items-center justify-center gap-4 mt-10">
+            <button id="prev-page-btn" onClick={onPrev} disabled={page<=1}
+              className="flex items-center gap-1 px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-25 disabled:cursor-not-allowed transition-all"
+              style={{background:"rgba(255,255,255,0.06)",color:"#a1a1aa"}}>
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+              Prev
+            </button>
+            <span className="text-xs text-zinc-500">Page {page} / {max}</span>
+            <button id="next-page-btn" onClick={onNext} disabled={page>=max}
+              className="flex items-center gap-1 px-4 py-2 rounded-xl text-xs font-semibold disabled:opacity-25 disabled:cursor-not-allowed transition-all"
+              style={{background:"rgba(255,255,255,0.06)",color:"#a1a1aa"}}>
+              Next
+              <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+            </button>
+          </div>
+        );
+      }
+
+      /* ── App ───────────────────────────────────────────────── */
+      function App() {
+        const [query, setQuery] = useState("");
+        const dq = useDebounce(query, 300);
+
+        const [movies, setMovies] = useState([]);
+        const [totalPages, setTotal] = useState(0);
+        const [page, setPage] = useState(1);
+        const [loading, setLoading] = useState(false);
+        const [error, setError] = useState(null);
+
+        const [imageBase, setImageBase] = useState("https://image.tmdb.org/t/p/");
+        const [activeTab, setActiveTab] = useState("search");
+
+        const [watchlist, setWatchlist] = useLocalStorage("cinetrack_watchlist", []);
+        const [watchlistSort, setWatchlistSort] = useState("rating");
+
+        const [selected, setSelected] = useState(null);
+        const [genreFilter, setGenreFilter] = useState(0);
+        const [sortBy, setSortBy] = useState("relevance");
+
+        const searchRef = useRef(null);
+
+        // TMDB config
+        useEffect(() => {
+          tmdb("/configuration")
+            .then(c=>setImageBase(c?.images?.secure_base_url||"https://image.tmdb.org/t/p/"))
+            .catch(()=>{});
+        },[]);
+
+        // Search
+        useEffect(() => {
+          if(!dq.trim()){setMovies([]);setTotal(0);return;}
+          let cancelled=false;
+          setLoading(true);setError(null);
+          tmdb("/search/movie",{query:dq, page, include_adult:false})
+            .then(data=>{
+              if(cancelled)return;
+              setMovies(data.results||[]);
+              setTotal(data.total_pages||0);
+            })
+            .catch(()=>{if(!cancelled)setError("Couldn't reach TMDB. Check your connection.");})
+            .finally(()=>{if(!cancelled)setLoading(false);});
+          return()=>{cancelled=true;};
+        },[dq,page]);
+
+        useEffect(()=>{setPage(1);},[dq]);
+        useEffect(()=>{window.scrollTo({top:0,behavior:"smooth"});},[page]);
+
+        const isInWatchlist = useCallback(id=>watchlist.some(m=>m.id===id),[watchlist]);
+        const toggleWatchlist = useCallback(movie=>{
+          setWatchlist(prev=>prev.some(m=>m.id===movie.id)?prev.filter(m=>m.id!==movie.id):[movie,...prev]);
+        },[setWatchlist]);
+
+        // Client-side genre filter + sort applied to fetched results
+        const visibleMovies = useMemo(()=>{
+          let list = genreFilter===0 ? movies : movies.filter(m=>(m.genre_ids||[]).includes(genreFilter));
+          if(sortBy==="rating")       list=[...list].sort((a,b)=>(b.vote_average||0)-(a.vote_average||0));
+          else if(sortBy==="popularity") list=[...list].sort((a,b)=>(b.popularity||0)-(a.popularity||0));
+          else if(sortBy==="year")    list=[...list].sort((a,b)=>(b.release_date||"").localeCompare(a.release_date||""));
+          return list;
+        },[movies, genreFilter, sortBy]);
+
+        const sortedWatchlist = useMemo(()=>[...watchlist].sort((a,b)=>{
+          if(watchlistSort==="rating") return (b.vote_average||0)-(a.vote_average||0);
+          if(watchlistSort==="year")   return (b.release_date||"").localeCompare(a.release_date||"");
+          return (a.title||"").localeCompare(b.title||"");
+        }),[watchlist,watchlistSort]);
+
+        return (
+          <>
+            <div className="min-h-screen" style={{background:"#111",color:"#fff"}}>
+
+              {/* ── Header ── */}
+              <header className="sticky top-0 z-30"
+                style={{background:"rgba(17,17,17,0.94)",backdropFilter:"blur(14px)",borderBottom:"1px solid rgba(255,255,255,0.05)"}}>
+                <div className="max-w-6xl mx-auto px-4 py-3.5 flex flex-col sm:flex-row items-center gap-3">
+
+                  {/* Logo */}
+                  <div className="flex items-center gap-2.5 flex-shrink-0">
+                    <div className="w-7 h-7 rounded-lg flex items-center justify-center" style={{background:"#E50914"}}>
+                      <svg className="w-4 h-4 text-white" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                    </div>
+                    <span className="text-base font-bold tracking-tight">CineTrack</span>
+                  </div>
+
+                  {/* Search input */}
+                  <div className="flex-1 relative w-full sm:max-w-md">
+                    <svg className="absolute left-3 top-1/2 w-3.5 h-3.5 text-zinc-500 pointer-events-none" style={{transform:"translateY(-50%)"}}
+                      viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                      <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                    </svg>
+                    <input ref={searchRef} id="search-input" type="text" value={query}
+                      onChange={e=>{setQuery(e.target.value);setActiveTab("search");}}
+                      onFocus={()=>setActiveTab("search")}
+                      placeholder="Search movies…"
+                      className="w-full text-sm text-white placeholder-zinc-600"
+                      style={{
+                        paddingLeft:"2.25rem",paddingRight:"2.25rem",paddingTop:"0.55rem",paddingBottom:"0.55rem",
+                        borderRadius:"0.75rem",background:"rgba(255,255,255,0.06)",
+                        border:"1px solid rgba(255,255,255,0.09)",outline:"none",fontFamily:"Inter,sans-serif",
+                      }}
+                      onFocus={e=>{setActiveTab("search");e.target.style.borderColor="rgba(229,9,20,0.5)";}}
+                      onBlur={e=>{e.target.style.borderColor="rgba(255,255,255,0.09)";}}
+                    />
+                    {query && (
+                      <button id="clear-search-btn"
+                        onClick={()=>{setQuery("");searchRef.current?.focus();}}
+                        className="absolute right-2.5 top-1/2 text-zinc-500 hover:text-white"
+                        style={{transform:"translateY(-50%)"}}>
+                        <svg className="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                          <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+                        </svg>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Tabs */}
+                  <div className="flex rounded-xl p-1 gap-0.5" style={{background:"rgba(255,255,255,0.05)"}}>
+                    {["search","watchlist"].map(tab=>(
+                      <button key={tab} id={`tab-${tab}`} onClick={()=>setActiveTab(tab)}
+                        className="relative px-4 py-1.5 rounded-lg text-xs font-semibold transition-all capitalize"
+                        style={{background:activeTab===tab?"#E50914":"transparent",color:activeTab===tab?"#fff":"#71717a"}}>
+                        {tab}
+                        {tab==="watchlist"&&watchlist.length>0&&(
+                          <span className="absolute flex items-center justify-center text-white font-bold"
+                            style={{top:"-6px",right:"-6px",minWidth:"16px",height:"16px",background:"#E50914",borderRadius:"9999px",fontSize:"9px",padding:"0 3px"}}>
+                            {watchlist.length}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </header>
+
+              {/* ── Main ── */}
+              <main className="max-w-6xl mx-auto px-4 py-7">
+
+                {/* ══ SEARCH TAB ══ */}
+                {activeTab==="search" && (
+                  <div>
+                    {error && (
+                      <div className="mb-5 p-3.5 rounded-xl flex items-center gap-2.5 text-sm"
+                        style={{background:"rgba(127,29,29,0.28)",border:"1px solid rgba(185,28,28,0.35)",color:"#FCA5A5"}}>
+                        <svg className="w-4 h-4 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+                        </svg>
+                        {error}
+                      </div>
+                    )}
+
+                    {/* Empty state */}
+                    {!query.trim()&&!loading&&(
+                      <div className="flex flex-col items-center justify-center py-28 text-center">
+                        <div className="w-16 h-16 rounded-full flex items-center justify-center mb-4"
+                          style={{background:"rgba(255,255,255,0.04)"}}>
+                          <svg className="w-8 h-8 text-zinc-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                            <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+                          </svg>
+                        </div>
+                        <p className="text-sm font-semibold text-zinc-400">Search for any movie</p>
+                        <p className="text-xs text-zinc-600 mt-1">Results appear as you type</p>
+                      </div>
+                    )}
+
+                    {/* Skeleton */}
+                    {loading&&(
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+                        {Array.from({length:10}).map((_,i)=><SkeletonCard key={i}/>)}
+                      </div>
+                    )}
+
+                    {/* No results */}
+                    {!loading&&query.trim()&&movies.length===0&&!error&&(
+                      <div className="flex flex-col items-center justify-center py-28 text-center">
+                        <div className="w-16 h-16 rounded-full flex items-center justify-center mb-4"
+                          style={{background:"rgba(255,255,255,0.04)"}}>
+                          <svg className="w-8 h-8 text-zinc-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                            <circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>
+                          </svg>
+                        </div>
+                        <p className="text-sm font-semibold text-zinc-400">No results for "{query}"</p>
+                        <p className="text-xs text-zinc-600 mt-1">Try a different title or spelling</p>
+                      </div>
+                    )}
+
+                    {/* Results */}
+                    {!loading&&movies.length>0&&(
+                      <>
+                        <SearchControls
+                          genreFilter={genreFilter} setGenreFilter={id=>{setGenreFilter(id);}}
+                          sortBy={sortBy} setSortBy={setSortBy}
+                        />
+                        {visibleMovies.length===0 ? (
+                          <div className="flex flex-col items-center justify-center py-20 text-center text-zinc-500 text-sm">
+                            No results match this genre filter.
+                          </div>
+                        ) : (
+                          <>
+                            <p className="text-xs text-zinc-600 mb-3.5">
+                              {visibleMovies.length} result{visibleMovies.length!==1?"s":""} for{" "}
+                              <span className="text-zinc-400 font-medium">"{dq}"</span>
+                            </p>
+                            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+                              {visibleMovies.map((m,i)=>(
+                                <MovieCard key={m.id} movie={m} imageBase={imageBase}
+                                  inWatchlist={isInWatchlist(m.id)} onToggle={toggleWatchlist}
+                                  onSelect={setSelected} index={i}/>
+                              ))}
+                            </div>
+                            <Pagination page={page} totalPages={totalPages}
+                              onPrev={()=>setPage(p=>Math.max(1,p-1))}
+                              onNext={()=>setPage(p=>p+1)}/>
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* ══ WATCHLIST TAB ══ */}
+                {activeTab==="watchlist" && (
+                  <div>
+                    <div className="mb-4">
+                      <h2 className="text-base font-bold">
+                        My Watchlist
+                        <span className="ml-2 text-xs font-normal text-zinc-500">
+                          ({watchlist.length} {watchlist.length===1?"movie":"movies"})
+                        </span>
+                      </h2>
+                    </div>
+                    {watchlist.length>0&&<WatchlistFilters sort={watchlistSort} onChange={setWatchlistSort}/>}
+                    {watchlist.length===0?(
+                      <div className="flex flex-col items-center justify-center py-28 text-center">
+                        <div className="w-16 h-16 rounded-full flex items-center justify-center mb-4"
+                          style={{background:"rgba(255,255,255,0.04)"}}>
+                          <svg className="w-8 h-8 text-zinc-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5">
+                            <path d="M20.84 4.61a5.5 5.5 0 00-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 00-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 000-7.78z" strokeLinecap="round" strokeLinejoin="round"/>
+                          </svg>
+                        </div>
+                        <p className="text-sm font-semibold text-zinc-400">Watchlist is empty</p>
+                        <p className="text-xs text-zinc-600 mt-1">Tap ♡ on any card to save it</p>
+                      </div>
+                    ):(
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-3.5">
+                        {sortedWatchlist.map((m,i)=>(
+                          <MovieCard key={m.id} movie={m} imageBase={imageBase}
+                            inWatchlist={isInWatchlist(m.id)} onToggle={toggleWatchlist}
+                            onSelect={setSelected} index={i}/>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </main>
+
+              <footer className="py-6 text-center text-xs text-zinc-700"
+                style={{borderTop:"1px solid rgba(255,255,255,0.04)"}}>
+                Powered by{" "}
+                <a href="https://www.themoviedb.org" target="_blank" rel="noreferrer" className="text-zinc-500 hover:text-white transition-colors">TMDB</a>
+                {" "}· CineTrack
+              </footer>
+            </div>
+
+            {/* Modal */}
+            {selected&&(
+              <MovieModal movie={selected} imageBase={imageBase}
+                inWatchlist={isInWatchlist(selected.id)}
+                onToggle={m=>{toggleWatchlist(m);}}
+                onClose={()=>setSelected(null)}/>
+            )}
+          </>
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+    </script>
+  </body>
+</html>
